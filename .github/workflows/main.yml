@@ -151,6 +151,33 @@ jobs:
           Write-Host $out
           exit $code
 
+      - name: Collect runtime DLLs (msdia140 + CRT)
+        if: always()
+        shell: pwsh
+        run: |
+          $sum = $env:GITHUB_STEP_SUMMARY
+          Add-Content -Path $sum -Value "## Runtime DLLs"
+          $dst = Join-Path $env:GITHUB_WORKSPACE "bin"
+          New-Item -ItemType Directory -Force -Path $dst | Out-Null
+
+          # msdia140.dll is required by pdb_load (NoRegCoCreate) - ships with the DIA SDK
+          $dia = Get-ChildItem "C:\Program Files (x86)\Microsoft Visual Studio\2022\*\DIA SDK\bin\amd64\msdia140.dll" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($dia) {
+            Copy-Item $dia.FullName $dst -Force
+            Add-Content -Path $sum -Value "- msdia140.dll from ``$($dia.FullName)`` ($([math]::Round($dia.Length/1KB,0)) KB)"
+          } else {
+            Add-Content -Path $sum -Value "- **msdia140.dll NOT FOUND on runner**"
+          }
+
+          # app-local CRT for msdia140 (built with /MD), safety net
+          foreach ($n in @("msvcp140.dll","vcruntime140.dll","vcruntime140_1.dll")) {
+            $p = Join-Path $env:SystemRoot "System32\$n"
+            if (Test-Path $p) { Copy-Item $p $dst -Force -ErrorAction SilentlyContinue }
+          }
+
+          Add-Content -Path $sum -Value "### bin contents"
+          Get-ChildItem $dst | Select-Object Name, Length | Format-Table -AutoSize | Out-String | ForEach-Object { Add-Content -Path $sum -Value $_ }
+
       - name: Report output
         if: always()
         shell: pwsh
@@ -175,8 +202,10 @@ jobs:
           path: |
             **/bin/*.exe
             **/bin/*.sys
+            **/bin/*.dll
             **/pt-injector.exe
             **/driver_x64.sys
+            **/msdia140.dll
           if-no-files-found: warn
 
       - name: Verify both binaries exist
