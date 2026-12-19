@@ -101,6 +101,25 @@ jobs:
           "WDK_INC=$km"  | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "WDK_LIB=$lib" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
+      - name: Patch - tolerate missing WdFilter.sys (no Defender / AtlasOS)
+        shell: pwsh
+        working-directory: ${{ env.SLN_DIR }}
+        run: |
+          $sum = $env:GITHUB_STEP_SUMMARY
+          $f = Join-Path $env:SLN_DIR "client\driver_mapper\driver_mapper.cpp"
+          $c = Get-Content -Path $f -Raw
+          $old = 'if (offsets_.MpBmDocOpenRules == offsets_.MpFreeDriverInfoEx) {'
+          $new = 'if (offsets_.MpBmDocOpenRules != 0 && offsets_.MpBmDocOpenRules == offsets_.MpFreeDriverInfoEx) {'
+          if ($c.Contains($old)) {
+            $c = $c.Replace($old, $new)
+            Set-Content -Path $f -Value $c -Encoding UTF8
+            Add-Content -Path $sum -Value "## Patch applied: WdFilter validation tolerates absence"
+            Write-Host "patched WdFilter validation"
+          } else {
+            Add-Content -Path $sum -Value "## Patch NOT applied (pattern not found) - build will use original code"
+            Write-Host "WARNING: pattern not found, continuing with original source"
+          }
+
       - name: Build attempt 1 - ClangCL
         id: a1
         continue-on-error: true
@@ -169,14 +188,39 @@ jobs:
             Add-Content -Path $sum -Value "- **msdia140.dll NOT FOUND on runner**"
           }
 
-          # app-local CRT for msdia140 (built with /MD), safety net
-          foreach ($n in @("msvcp140.dll","vcruntime140.dll","vcruntime140_1.dll")) {
-            $p = Join-Path $env:SystemRoot "System32\$n"
-            if (Test-Path $p) { Copy-Item $p $dst -Force -ErrorAction SilentlyContinue }
+          # app-local CRT for msdia140 (built with /MD) - ship the whole family
+          $crtNames = @(
+            "msvcp140.dll","msvcp140_1.dll","msvcp140_2.dll","msvcp140_atomic_wait.dll",
+            "msvcp140_codecvt_ids.dll","vcruntime140.dll","vcruntime140_1.dll","concrt140.dll"
+          )
+          foreach ($n in $crtNames) {
+            $src = Join-Path $env:SystemRoot "System32\$n"
+            if (Test-Path $src) {
+              Copy-Item $src $dst -Force -ErrorAction SilentlyContinue
+              Add-Content -Path $sum -Value "- $n ($([math]::Round((Get-Item $src).Length/1KB,0)) KB)"
+            } else {
+              Add-Content -Path $sum -Value "- $n missing on runner"
+            }
           }
 
           Add-Content -Path $sum -Value "### bin contents"
           Get-ChildItem $dst | Select-Object Name, Length | Format-Table -AutoSize | Out-String | ForEach-Object { Add-Content -Path $sum -Value $_ }
+
+          # --- verify msdia140.dll actually loads with the shipped CRT next to it ---
+          $sig = '[DllImport("kernel32", SetLastError=true, CharSet=CharSet.Unicode)] public static extern IntPtr LoadLibraryW(string p); [DllImport("kernel32", SetLastError=true, CharSet=CharSet.Unicode)] public static extern bool SetDllDirectoryW(string p);'
+          Add-Type -Namespace W -Name K -MemberDefinition $sig
+          if (Test-Path (Join-Path $dst "msdia140.dll")) {
+            [void][W.K]::SetDllDirectoryW($dst)
+            $h = [W.K]::LoadLibraryW((Join-Path $dst "msdia140.dll"))
+            if ($h -eq [IntPtr]::Zero) {
+              $err = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
+              Add-Content -Path $sum -Value "### msdia140.dll load test: **FAILED** (Win32 $err)"
+              Write-Host "msdia140 load test FAILED: $err"
+            } else {
+              Add-Content -Path $sum -Value "### msdia140.dll load test: **OK**"
+              Write-Host "msdia140 load test OK"
+            }
+          }
 
       - name: Report output
         if: always()
@@ -191,8 +235,14 @@ jobs:
           git config user.name  "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add ci-report.md
-          git commit -m "ci: build report [skip ci]"
-          if ($LASTEXITCODE -eq 0) { git push }
+          git diff --cached --quiet
+          if ($LASTEXITCODE -ne 0) {
+            git commit -m "ci: build report [skip ci]"
+            if ($LASTEXITCODE -eq 0) { git push }
+          } else {
+            Write-Host "report unchanged, nothing to commit"
+          }
+          exit 0
 
       - name: Upload artifacts
         if: always()
