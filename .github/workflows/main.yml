@@ -143,6 +143,21 @@ jobs:
             }
           }
 
+          # ---- 3) pdb\pdb.hpp is wrongly listed as <ClCompile> ----
+          # MSVC compiles it and overwrites the real pdb.obj with an empty one,
+          # which causes LNK4042 + LNK2019 for every pdb_* symbol.
+          $vp = Join-Path $env:SLN_DIR "client\client.vcxproj"
+          $vt = Get-Content -Path $vp -Raw
+          $bad  = '<ClCompile Include="pdb\pdb.hpp" />'
+          $good = '<ClInclude Include="pdb\pdb.hpp" />'
+          if ($vt.Contains($bad)) {
+            Set-Content -Path $vp -Value $vt.Replace($bad, $good) -Encoding UTF8
+            Add-Content -Path $sum -Value "- pdb.hpp moved out of ClCompile: **patched**"
+            Write-Host "patched pdb.hpp ClCompile -> ClInclude"
+          } else {
+            Add-Content -Path $sum -Value "- pdb.hpp ClCompile: pattern NOT found (already fixed?)"
+          }
+
       - name: Build attempt 1 - ClangCL
         id: a1
         continue-on-error: true
