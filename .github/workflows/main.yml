@@ -101,23 +101,46 @@ jobs:
           "WDK_INC=$km"  | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "WDK_LIB=$lib" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
-      - name: Patch - tolerate missing WdFilter.sys (no Defender / AtlasOS)
+      - name: Patch sources (WdFilter validation + IntDir separation)
         shell: pwsh
         working-directory: ${{ env.SLN_DIR }}
         run: |
           $sum = $env:GITHUB_STEP_SUMMARY
+          Add-Content -Path $sum -Value "## Source patches"
+
+          # ---- 1) tolerate missing WdFilter.sys (no Defender / AtlasOS) ----
           $f = Join-Path $env:SLN_DIR "client\driver_mapper\driver_mapper.cpp"
           $c = Get-Content -Path $f -Raw
           $old = 'if (offsets_.MpBmDocOpenRules == offsets_.MpFreeDriverInfoEx) {'
           $new = 'if (offsets_.MpBmDocOpenRules != 0 && offsets_.MpBmDocOpenRules == offsets_.MpFreeDriverInfoEx) {'
           if ($c.Contains($old)) {
-            $c = $c.Replace($old, $new)
-            Set-Content -Path $f -Value $c -Encoding UTF8
-            Add-Content -Path $sum -Value "## Patch applied: WdFilter validation tolerates absence"
+            Set-Content -Path $f -Value $c.Replace($old, $new) -Encoding UTF8
+            Add-Content -Path $sum -Value "- WdFilter validation: **patched**"
             Write-Host "patched WdFilter validation"
           } else {
-            Add-Content -Path $sum -Value "## Patch NOT applied (pattern not found) - build will use original code"
-            Write-Host "WARNING: pattern not found, continuing with original source"
+            Add-Content -Path $sum -Value "- WdFilter validation: pattern NOT found"
+          }
+
+          # ---- 2) separate intermediate dirs per project ----
+          # both projects wrote entry.obj / utils.obj into the SAME bin\intermediates\,
+          # which races under parallel builds and causes random LNK2019 / LNK4042.
+          $before = '<IntDir>$(SolutionDir)bin\intermediates\</IntDir>'
+          foreach ($pair in @(@("client\client.vcxproj","client"), @("driver\driver.vcxproj","driver"))) {
+            $path = Join-Path $env:SLN_DIR $pair[0]
+            $name = $pair[1]
+            if (-not (Test-Path $path)) {
+              Add-Content -Path $sum -Value "- $name project: file missing"
+              continue
+            }
+            $t = Get-Content -Path $path -Raw
+            $after = "<IntDir>`$(SolutionDir)bin\obj\$name\</IntDir>"
+            if ($t.Contains($before)) {
+              Set-Content -Path $path -Value $t.Replace($before, $after) -Encoding UTF8
+              Add-Content -Path $sum -Value "- $name IntDir: **separated**"
+              Write-Host "separated IntDir for $name"
+            } else {
+              Add-Content -Path $sum -Value "- $name IntDir: pattern NOT found"
+            }
           }
 
       - name: Build attempt 1 - ClangCL
@@ -170,8 +193,20 @@ jobs:
           Write-Host $out
           exit $code
 
-      - name: Collect runtime DLLs (msdia140 + CRT)
+      - name: Verify both binaries exist
         if: always()
+        shell: pwsh
+        run: |
+          $f = Get-ChildItem -Path . -Include *.exe,*.sys -Recurse -ErrorAction SilentlyContinue
+          $exe = $f | Where-Object { $_.Extension -eq '.exe' }
+          $sys = $f | Where-Object { $_.Extension -eq '.sys' }
+          if (-not $exe) { Write-Error "No .exe produced" }
+          if (-not $sys) { Write-Error "No .sys produced" }
+          if (-not $exe -or -not $sys) { exit 1 }
+          Write-Host "OK: exe + sys produced"
+
+      - name: Collect runtime DLLs (msdia140 + CRT)
+        if: success()
         shell: pwsh
         run: |
           $sum = $env:GITHUB_STEP_SUMMARY
@@ -245,7 +280,7 @@ jobs:
           exit 0
 
       - name: Upload artifacts
-        if: always()
+        if: success()
         uses: actions/upload-artifact@v4
         with:
           name: pt-injector-release
@@ -257,15 +292,3 @@ jobs:
             **/driver_x64.sys
             **/msdia140.dll
           if-no-files-found: warn
-
-      - name: Verify both binaries exist
-        if: always()
-        shell: pwsh
-        run: |
-          $f = Get-ChildItem -Path . -Include *.exe,*.sys -Recurse -ErrorAction SilentlyContinue
-          $exe = $f | Where-Object { $_.Extension -eq '.exe' }
-          $sys = $f | Where-Object { $_.Extension -eq '.sys' }
-          if (-not $exe) { Write-Error "No .exe produced" }
-          if (-not $sys) { Write-Error "No .sys produced" }
-          if (-not $exe -or -not $sys) { exit 1 }
-          Write-Host "OK: exe + sys produced"
