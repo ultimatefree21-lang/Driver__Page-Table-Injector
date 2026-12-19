@@ -12,51 +12,78 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Locate solution file
+      - name: Preflight diagnostics (public summary)
         shell: pwsh
         run: |
+          $sum = $env:GITHUB_STEP_SUMMARY
+          function L($m) { Write-Host $m; Add-Content -Path $sum -Value $m }
+
+          L "## Preflight"
+          L ""
+          L "**Workspace:** ``$PWD``"
+          L ""
+          L "### Files at repo root"
+          L '```'
+          (Get-ChildItem -Name | Out-String).Trim() | ForEach-Object { L $_ }
+          L '```'
+
+          L "### MSBuild"
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          L "vswhere exists: $(Test-Path $vswhere)"
+          if (Test-Path $vswhere) {
+            $vsPath = & $vswhere -latest -products * -requires Microsoft.Component.MSBuild -property installationPath
+            L "VS path: $vsPath"
+          } else { $vsPath = "" }
+          $msb = Join-Path $vsPath "MSBuild\Current\Bin\MSBuild.exe"
+          L "MSBuild.exe: $msb (exists: $(Test-Path $msb))"
+          if (-not (Test-Path $msb)) {
+            $alt = (Get-ChildItem "C:\Program Files\Microsoft Visual Studio\2022\*\MSBuild\Current\Bin\MSBuild.exe" -ErrorAction SilentlyContinue | Select-Object -First 1)
+            if ($alt) { $msb = $alt.FullName; L "Fallback MSBuild: $msb" }
+          }
+          L "PATH msbuild: $((Get-Command msbuild -ErrorAction SilentlyContinue).Source)"
+
+          L ""
+          L "### x64 PlatformToolsets available"
+          L '```'
+          (Get-ChildItem "C:\Program Files\Microsoft Visual Studio\2022\*\MSBuild\Microsoft\VC\v170\Platforms\x64\PlatformToolsets" -Directory -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name | Out-String).Trim() | ForEach-Object { L $_ }
+          L '```'
+
+          L "### Windows SDK versions installed"
+          L '```'
+          (Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\Include" -Directory -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name | Out-String).Trim() | ForEach-Object { L $_ }
+          L '```'
+
+          if ($msb) { "MSBUILD_EXE=$msb" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8 }
           $sln = Get-ChildItem -Path . -Filter *.sln -Recurse | Select-Object -First 1
-          if (-not $sln) { Write-Error "No .sln found in repo!"; exit 1 }
-          Write-Host "Found solution: $($sln.FullName)"
-          "SLN_DIR=$($sln.DirectoryName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          if ($sln) {
+            L "### Solution: ``$($sln.FullName)``"
+            "SLN_DIR=$($sln.DirectoryName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          } else { L "**NO .sln FOUND**" }
 
-      - name: Setup MSBuild
-        uses: microsoft/setup-msbuild@v2
-
-      - name: Preflight diagnostics
+      - name: Get WDK from NuGet
         shell: pwsh
         run: |
-          Write-Host "=== MSBuild ==="
-          msbuild -version
-          Write-Host "=== Available x64 PlatformToolsets ==="
-          Get-ChildItem "C:\Program Files\Microsoft Visual Studio\2022\*\MSBuild\Microsoft\VC\v170\Platforms\x64\PlatformToolsets" -Directory -ErrorAction SilentlyContinue |
-            Select-Object -ExpandProperty Name
-          Write-Host "=== Windows SDK versions ==="
-          Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\Include" -Directory -ErrorAction SilentlyContinue |
-            Select-Object -ExpandProperty Name
-
-      - name: Get WDK headers and libs from NuGet
-        shell: pwsh
-        run: |
-          $ver  = "10.0.26100.6584"
-          $url  = "https://api.nuget.org/v3-flatcontainer/microsoft.windows.wdk.x64/$ver/microsoft.windows.wdk.x64.$ver.nupkg"
-          $zip  = Join-Path $env:RUNNER_TEMP "wdk.zip"
-          $dst  = Join-Path $env:RUNNER_TEMP "wdk"
+          $sum = $env:GITHUB_STEP_SUMMARY
+          function L($m) { Write-Host $m; Add-Content -Path $sum -Value $m }
+          $ver = "10.0.26100.6584"
+          $url = "https://api.nuget.org/v3-flatcontainer/microsoft.windows.wdk.x64/$ver/microsoft.windows.wdk.x64.$ver.nupkg"
+          $zip = Join-Path $env:RUNNER_TEMP "wdk.zip"
+          $dst = Join-Path $env:RUNNER_TEMP "wdk"
           Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing
           Expand-Archive -Path $zip -DestinationPath $dst -Force
-
-          $km     = Join-Path $dst "c\Include\10.0.26100.0\km"
-          $shared = Join-Path $dst "c\Include\10.0.26100.0\shared"
-          $lib    = Join-Path $dst "c\Lib\10.0.26100.0\km\x64"
-
-          foreach ($p in @($km, $lib)) {
-            if (-not (Test-Path $p)) { Write-Error "Missing WDK path: $p"; exit 1 }
-          }
-          Write-Host "ntifs.h: $(Test-Path (Join-Path $km 'ntifs.h'))"
-          Write-Host "ntoskrnl.lib: $(Test-Path (Join-Path $lib 'ntoskrnl.lib'))"
-
-          $inc = $km
-          if (Test-Path $shared) { $inc = "$km;$shared" }
+          $km  = Join-Path $dst "c\Include\10.0.26100.0\km"
+          $shr = Join-Path $dst "c\Include\10.0.26100.0\shared"
+          $lib = Join-Path $dst "c\Lib\10.0.26100.0\km\x64"
+          L "## WDK"
+          L ""
+          L "| path | exists |"
+          L "|---|---|"
+          L "| km | $(Test-Path $km) |"
+          L "| shared | $(Test-Path $shr) |"
+          L "| lib x64 | $(Test-Path $lib) |"
+          L "| ntifs.h | $(Test-Path (Join-Path $km 'ntifs.h')) |"
+          L "| ntoskrnl.lib | $(Test-Path (Join-Path $lib 'ntoskrnl.lib')) |"
+          $inc = $km; if (Test-Path $shr) { $inc = "$km;$shr" }
           "WDK_INC=$inc" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "WDK_LIB=$lib" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
@@ -70,59 +97,61 @@ jobs:
             if ($n -ne $c) { Set-Content -Path $_.FullName -Value $n -Encoding UTF8 }
           }
 
-      - name: Build attempt 1 - MSVC v143 toolset
+      - name: Build attempt 1 - MSVC v143
         id: a1
         continue-on-error: true
         shell: pwsh
         working-directory: ${{ env.SLN_DIR }}
         run: |
-          Write-Host "Attempt 1: PlatformToolset=v143 (MSVC)"
-          msbuild injector.sln `
-            /p:Configuration=Release `
-            /p:Platform=x64 `
-            /p:PlatformToolset=v143 `
-            "/p:WDKIncludePath=$env:WDK_INC" `
-            "/p:WDKLibPath=$env:WDK_LIB" `
-            /m /v:n 2>&1 | Tee-Object -FilePath "$env:RUNNER_TEMP\build-a1.log"
-          Write-Host "Exit code: $LASTEXITCODE"
-          exit $LASTEXITCODE
+          $sum = $env:GITHUB_STEP_SUMMARY
+          Add-Content -Path $sum -Value "## Build attempt 1 - MSVC v143"
+          Add-Content -Path $sum -Value '```'
+          $out = & $env:MSBUILD_EXE injector.sln `
+            /p:Configuration=Release /p:Platform=x64 /p:PlatformToolset=v143 `
+            "/p:WDKIncludePath=$env:WDK_INC" "/p:WDKLibPath=$env:WDK_LIB" `
+            /m /v:m 2>&1 | Out-String
+          $code = $LASTEXITCODE
+          $trim = ($out -split "`n" | Select-Object -First 120) -join "`n"
+          Add-Content -Path $sum -Value $trim
+          Add-Content -Path $sum -Value '```'
+          Add-Content -Path $sum -Value "**Exit code: $code**"
+          Write-Host $out
+          exit $code
 
-      - name: Build attempt 2 - ClangCL toolset
+      - name: Build attempt 2 - ClangCL
         if: steps.a1.outcome == 'failure'
-        id: a2
         continue-on-error: true
         shell: pwsh
         working-directory: ${{ env.SLN_DIR }}
         run: |
-          Write-Host "Attempt 2: PlatformToolset=ClangCL"
+          $sum = $env:GITHUB_STEP_SUMMARY
+          Add-Content -Path $sum -Value "## Build attempt 2 - ClangCL"
+          Add-Content -Path $sum -Value '```'
           $llvm = "C:\Program Files\LLVM"
-          if (-not (Test-Path "$llvm\bin\clang-cl.exe")) {
-            choco install llvm --yes --no-progress
-          }
-          & "$llvm\bin\clang-cl.exe" --version
-          msbuild injector.sln `
-            /p:Configuration=Release `
-            /p:Platform=x64 `
-            /p:PlatformToolset=ClangCL `
+          if (-not (Test-Path "$llvm\bin\clang-cl.exe")) { choco install llvm --yes --no-progress }
+          Add-Content -Path $sum -Value "clang-cl: $((& "$llvm\bin\clang-cl.exe" --version 2>&1 | Select-Object -First 1))"
+          $out = & $env:MSBUILD_EXE injector.sln `
+            /p:Configuration=Release /p:Platform=x64 /p:PlatformToolset=ClangCL `
             "/p:LLVMInstallDir=$llvm" `
-            "/p:WDKIncludePath=$env:WDK_INC" `
-            "/p:WDKLibPath=$env:WDK_LIB" `
-            /m /v:n 2>&1 | Tee-Object -FilePath "$env:RUNNER_TEMP\build-a2.log"
-          Write-Host "Exit code: $LASTEXITCODE"
-          exit $LASTEXITCODE
+            "/p:WDKIncludePath=$env:WDK_INC" "/p:WDKLibPath=$env:WDK_LIB" `
+            /m /v:m 2>&1 | Out-String
+          $code = $LASTEXITCODE
+          $trim = ($out -split "`n" | Select-Object -First 120) -join "`n"
+          Add-Content -Path $sum -Value $trim
+          Add-Content -Path $sum -Value '```'
+          Add-Content -Path $sum -Value "**Exit code: $code**"
+          Write-Host $out
+          exit $code
 
-      - name: Show build output
+      - name: Final summary
         if: always()
         shell: pwsh
         run: |
-          Get-ChildItem -Path . -Include *.exe,*.sys -Recurse -ErrorAction SilentlyContinue |
-            Select-Object FullName, Length | Format-Table -AutoSize
-          Write-Host "=== last 60 lines of attempt 1 ==="
-          $l = Join-Path $env:RUNNER_TEMP "build-a1.log"
-          if (Test-Path $l) { Get-Content $l -Tail 60 }
-          Write-Host "=== last 60 lines of attempt 2 ==="
-          $l2 = Join-Path $env:RUNNER_TEMP "build-a2.log"
-          if (Test-Path $l2) { Get-Content $l2 -Tail 60 }
+          $sum = $env:GITHUB_STEP_SUMMARY
+          Add-Content -Path $sum -Value "## Output files"
+          $f = Get-ChildItem -Path . -Include *.exe,*.sys -Recurse -ErrorAction SilentlyContinue
+          if ($f) { foreach ($x in $f) { Add-Content -Path $sum -Value "- ``$($x.FullName)`` ($($x.Length) bytes)" } }
+          else { Add-Content -Path $sum -Value "_none_" }
 
       - name: Upload artifacts
         if: always()
@@ -134,12 +163,4 @@ jobs:
             **/bin/*.sys
             **/pt-injector.exe
             **/driver_x64.sys
-          if-no-files-found: warn
-
-      - name: Upload build logs
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: build-logs
-          path: ${{ runner.temp }}/build-*.log
           if-no-files-found: warn
