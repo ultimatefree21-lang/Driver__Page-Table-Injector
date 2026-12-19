@@ -18,13 +18,12 @@ jobs:
       - name: Setup MSBuild
         uses: microsoft/setup-msbuild@v2
 
-      - name: Locate solution and tools
+      - name: Locate solution and toolchains
         shell: pwsh
         run: |
           $sum = $env:GITHUB_STEP_SUMMARY
           function L($m) { Write-Host $m; Add-Content -Path $sum -Value $m }
           L "# PT-Injector CI report"
-          L ""
           L "## Preflight"
 
           $sln = Get-ChildItem -Path . -Filter *.sln -Recurse | Select-Object -First 1
@@ -35,12 +34,49 @@ jobs:
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
           $vsPath = (& $vswhere -latest -products * -requires Microsoft.Component.MSBuild -property installationPath) -join ""
           $msb = Join-Path $vsPath "MSBuild\Current\Bin\MSBuild.exe"
-          L "MSBuild: ``$msb`` = $(Test-Path $msb)"
+          L "MSBuild exists: $(Test-Path $msb)"
           "MSBUILD_EXE=$msb" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
-          $llvm = "C:\Program Files\LLVM"
-          L "clang-cl: $(Test-Path "$llvm\bin\clang-cl.exe")"
-          "LLVM_DIR=$llvm" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          # --- find an LLVM install that matches the required lib\clang\<major> layout ---
+          $cands = @()
+          $cands += (Get-ChildItem "C:\Program Files\Microsoft Visual Studio\2022\*\VC\Tools\Llvm\x64" -Directory -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName)
+          $cands += "C:\Program Files\LLVM"
+
+          $chosen = $null; $ver = $null
+          L ""
+          L "### LLVM candidates"
+          L "| path | clang | lib\clang\major | usable |"
+          L "|---|---|---|---|"
+          foreach ($c in $cands) {
+            $exe = Join-Path $c "bin\clang-cl.exe"
+            if (-not (Test-Path $exe)) { L "| $c | - | - | no (no clang-cl) |"; continue }
+            $txt = (& $exe --version 2>&1 | Out-String)
+            $m = [regex]::Match($txt, 'clang version (\d+\.\d+\.\d+)')
+            if (-not $m.Success) { L "| $c | ? | - | no |"; continue }
+            $v = $m.Groups[1].Value
+            $major = $v.Split('.')[0]
+            $folder = Join-Path $c "lib\clang\$major"
+            $ok = Test-Path $folder
+            L "| $c | $v | $major ($ok) | $ok |"
+            if ($ok -and -not $chosen) { $chosen = $c; $ver = $v }
+          }
+
+          if (-not $chosen) {
+            # last resort: use whatever clang-cl we have and strip the version pin
+            $chosen = "C:\Program Files\LLVM"
+            $exe = Join-Path $chosen "bin\clang-cl.exe"
+            if (Test-Path $exe) {
+              $txt = (& $exe --version 2>&1 | Out-String)
+              $m = [regex]::Match($txt, 'clang version (\d+\.\d+\.\d+)')
+              if ($m.Success) { $ver = $m.Groups[1].Value }
+            }
+            L "**No ideal LLVM install found, falling back to $chosen ($ver)**"
+          }
+
+          L ""
+          L "**Selected LLVM:** ``$chosen`` version ``$ver``"
+          "LLVM_DIR=$chosen" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "LLVM_VER=$ver"    | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Get WDK from NuGet
         shell: pwsh
@@ -59,22 +95,11 @@ jobs:
           if (-not (Test-Path $lib)) { Write-Error "missing $lib"; exit 1 }
 
           Add-Content -Path $sum -Value "## WDK"
-          Add-Content -Path $sum -Value "km=$(Test-Path (Join-Path $km 'ntifs.h')) lib=$(Test-Path (Join-Path $lib 'ntoskrnl.lib'))"
+          Add-Content -Path $sum -Value "ntifs.h=$(Test-Path (Join-Path $km 'ntifs.h')) ntoskrnl.lib=$(Test-Path (Join-Path $lib 'ntoskrnl.lib'))"
 
-          # IMPORTANT: a single path only. ';' would be parsed by MSBuild as a
-          # property separator and fail with MSB1006.
+          # single path only - ';' is a property separator for MSBuild (MSB1006)
           "WDK_INC=$km"  | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "WDK_LIB=$lib" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-
-      - name: Remove hardcoded LLVM version pin
-        shell: pwsh
-        working-directory: ${{ env.SLN_DIR }}
-        run: |
-          Get-ChildItem -Path . -Filter *.vcxproj -Recurse | ForEach-Object {
-            $c = Get-Content $_.FullName -Raw
-            $n = $c -replace '<LLVMToolsVersion>[^<]*</LLVMToolsVersion>', ''
-            if ($n -ne $c) { Set-Content -Path $_.FullName -Value $n -Encoding UTF8 }
-          }
 
       - name: Build attempt 1 - ClangCL
         id: a1
@@ -83,7 +108,7 @@ jobs:
         working-directory: ${{ env.SLN_DIR }}
         run: |
           $sum = $env:GITHUB_STEP_SUMMARY
-          Add-Content -Path $sum -Value "## Attempt 1 - ClangCL"
+          Add-Content -Path $sum -Value "## Attempt 1 - ClangCL $env:LLVM_VER"
           Add-Content -Path $sum -Value '```'
           $out = & $env:MSBUILD_EXE injector.sln `
             /p:Configuration=Release `
@@ -91,6 +116,7 @@ jobs:
             /p:PlatformToolset=ClangCL `
             /p:WindowsTargetPlatformVersion=10.0.26100.0 `
             "/p:LLVMInstallDir=$env:LLVM_DIR" `
+            "/p:LLVMToolsVersion=$env:LLVM_VER" `
             "/p:WDKIncludePath=$env:WDK_INC" `
             "/p:WDKLibPath=$env:WDK_LIB" `
             /m /v:m 2>&1 | Out-String
@@ -152,3 +178,15 @@ jobs:
             **/pt-injector.exe
             **/driver_x64.sys
           if-no-files-found: warn
+
+      - name: Verify both binaries exist
+        if: always()
+        shell: pwsh
+        run: |
+          $f = Get-ChildItem -Path . -Include *.exe,*.sys -Recurse -ErrorAction SilentlyContinue
+          $exe = $f | Where-Object { $_.Extension -eq '.exe' }
+          $sys = $f | Where-Object { $_.Extension -eq '.sys' }
+          if (-not $exe) { Write-Error "No .exe produced" }
+          if (-not $sys) { Write-Error "No .sys produced" }
+          if (-not $exe -or -not $sys) { exit 1 }
+          Write-Host "OK: exe + sys produced"
