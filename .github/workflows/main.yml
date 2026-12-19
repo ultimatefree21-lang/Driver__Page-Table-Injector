@@ -220,6 +220,48 @@ jobs:
           if (-not $exe -or -not $sys) { exit 1 }
           Write-Host "OK: exe + sys produced"
 
+      - name: Write test target source
+        shell: pwsh
+        run: |
+          $src = @(
+            '#include <windows.h>',
+            '',
+            'LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {',
+            '  if (m == WM_DESTROY) { PostQuitMessage(0); return 0; }',
+            '  return DefWindowProcW(h, m, w, l);',
+            '}',
+            '',
+            'int APIENTRY wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {',
+            '  WNDCLASSW wc = {};',
+            '  wc.lpfnWndProc   = WndProc;',
+            '  wc.hInstance     = hInst;',
+            '  wc.hCursor       = LoadCursorW(NULL, IDC_ARROW);',
+            '  wc.hbrBackground = (HBRUSH)GetStockObject(WHITE_BRUSH);',
+            '  wc.lpszClassName = L"Pttest";',
+            '  if (!RegisterClassW(&wc)) return 1;',
+            '  HWND hwnd = CreateWindowExW(0, L"Pttest", L"PT Test Target - safe to inject",',
+            '                              WS_OVERLAPPEDWINDOW | WS_VISIBLE,',
+            '                              120, 120, 700, 480, NULL, NULL, hInst, NULL);',
+            '  if (!hwnd) return 1;',
+            '  MSG msg;',
+            '  while (GetMessageW(&msg, NULL, 0, 0)) {',
+            '    TranslateMessage(&msg);',
+            '    DispatchMessageW(&msg);',
+            '  }',
+            '  return 0;',
+            '}'
+          )
+          Set-Content -Path "pt-target.cpp" -Value $src -Encoding UTF8
+          Write-Host "target source written"
+
+      - name: Build test target (x64, CFG disabled)
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat" >nul
+          if not exist bin mkdir bin
+          cl /nologo /EHsc /MT /O2 /DUNICODE /D_UNICODE /guard:cf- pt-target.cpp /link /SUBSYSTEM:WINDOWS /MACHINE:X64 /OUT:bin\pt-target.exe user32.lib gdi32.lib
+          if exist bin\pt-target.exe (echo TARGET_BUILD_OK) else (echo TARGET_BUILD_FAILED)
+
       - name: Collect runtime DLLs (msdia140 + CRT)
         if: success()
         shell: pwsh
