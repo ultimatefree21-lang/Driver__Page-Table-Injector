@@ -16,51 +16,91 @@ jobs:
         shell: pwsh
         run: |
           $sln = Get-ChildItem -Path . -Filter *.sln -Recurse | Select-Object -First 1
-          if (-not $sln) { Write-Error "No .sln found!"; exit 1 }
+          if (-not $sln) { Write-Error "No .sln found in repo!"; exit 1 }
           Write-Host "Found solution: $($sln.FullName)"
           "SLN_DIR=$($sln.DirectoryName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Setup MSBuild
         uses: microsoft/setup-msbuild@v2
 
-      - name: Install Windows Driver Kit (WDK)
+      - name: Ensure clang-cl (LLVM) is available
         shell: pwsh
         run: |
-          choco install windowsdriverkit --yes --no-progress
-          Write-Host "--- Installed WDK versions ---"
-          Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\Include" -Directory -ErrorAction SilentlyContinue |
-            Select-Object -ExpandProperty Name
+          $candidates = @(
+            "C:\Program Files\LLVM",
+            "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Tools\Llvm\x64",
+            "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\Llvm\x64"
+          )
+          $found = $null
+          foreach ($c in $candidates) {
+            if (Test-Path (Join-Path $c "bin\clang-cl.exe")) { $found = $c; break }
+          }
+          if (-not $found) {
+            Write-Host "clang-cl not found, installing LLVM via chocolatey..."
+            choco install llvm --yes --no-progress
+            $found = "C:\Program Files\LLVM"
+          }
+          if (-not (Test-Path (Join-Path $found "bin\clang-cl.exe"))) {
+            Write-Error "clang-cl still missing at $found"; exit 1
+          }
+          & (Join-Path $found "bin\clang-cl.exe") --version
+          "LLVM_DIR=$found" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
-      - name: Report LLVM / clang toolset
+      - name: Get WDK headers and libs from NuGet (no installer needed)
         shell: pwsh
         run: |
-          Get-ChildItem "C:\Program Files\Microsoft Visual Studio\2022" -Directory -ErrorAction SilentlyContinue |
-            Select-Object -ExpandProperty Name
-          $llvm = Get-ChildItem "C:\Program Files\Microsoft Visual Studio\2022\*\VC\Tools\Llvm" -Directory -ErrorAction SilentlyContinue
-          foreach ($d in $llvm) { Write-Host "LLVM dir: $($d.FullName)" }
-          clang-cl --version 2>$null
+          $ver = "10.0.26100.6584"
+          $url = "https://api.nuget.org/v3-flatcontainer/microsoft.windows.wdk.x64/$ver/microsoft.windows.wdk.x64.$ver.nupkg"
+          $zip = Join-Path $env:RUNNER_TEMP "wdk.zip"
+          $dst = Join-Path $env:RUNNER_TEMP "wdk"
+          Write-Host "Downloading $url"
+          Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing
+          Write-Host "Extracting..."
+          Expand-Archive -Path $zip -DestinationPath $dst -Force
 
-      - name: Build (Release x64)
-        id: build1
-        continue-on-error: true
+          $km     = Join-Path $dst "c\Include\$ver.0\km"
+          if (-not (Test-Path $km)) { $km = Join-Path $dst "c\Include\10.0.26100.0\km" }
+          $shared = Join-Path $dst "c\Include\10.0.26100.0\shared"
+          $lib    = Join-Path $dst "c\Lib\10.0.26100.0\km\x64"
+
+          foreach ($p in @($km, $lib)) {
+            if (-not (Test-Path $p)) { Write-Error "Missing WDK path: $p"; exit 1 }
+          }
+          Write-Host "km    = $km"
+          Write-Host "lib   = $lib"
+          Write-Host "ntifs.h present: $(Test-Path (Join-Path $km 'ntifs.h'))"
+          Write-Host "wdm.lib present: $(Test-Path (Join-Path $lib 'wdm.lib'))"
+
+          $inc = $km
+          if (Test-Path $shared) { $inc = "$km;$shared" }
+
+          "WDK_INC=$inc"       | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "WDK_LIB=$lib"       | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Remove hardcoded LLVM version pin from projects
         shell: pwsh
         working-directory: ${{ env.SLN_DIR }}
         run: |
-          msbuild injector.sln /p:Configuration=Release /p:Platform=x64 /m /v:n
-
-      - name: Fallback - relax LLVM version pin and retry
-        if: steps.build1.outcome == 'failure'
-        shell: pwsh
-        working-directory: ${{ env.SLN_DIR }}
-        run: |
-          Write-Host "First attempt failed. Removing LLVMToolsVersion pin and retrying..."
           Get-ChildItem -Path . -Filter *.vcxproj -Recurse | ForEach-Object {
             $c = Get-Content $_.FullName -Raw
-            $c = $c -replace '<LLVMToolsVersion>[^<]*</LLVMToolsVersion>', '<LLVMToolsVersion></LLVMToolsVersion>'
-            Set-Content -Path $_.FullName -Value $c -Encoding UTF8
-            Write-Host "Patched $($_.Name)"
+            $new = $c -replace '<LLVMToolsVersion>[^<]*</LLVMToolsVersion>', ''
+            if ($new -ne $c) {
+              Set-Content -Path $_.FullName -Value $new -Encoding UTF8
+              Write-Host "Patched $($_.Name)"
+            }
           }
-          msbuild injector.sln /p:Configuration=Release /p:Platform=x64 /m /v:n
+
+      - name: Build (Release x64)
+        shell: pwsh
+        working-directory: ${{ env.SLN_DIR }}
+        run: |
+          msbuild injector.sln `
+            /p:Configuration=Release `
+            /p:Platform=x64 `
+            "/p:LLVMInstallDir=$env:LLVM_DIR" `
+            "/p:WDKIncludePath=$env:WDK_INC" `
+            "/p:WDKLibPath=$env:WDK_LIB" `
+            /m /v:n
 
       - name: Show build output
         if: always()
