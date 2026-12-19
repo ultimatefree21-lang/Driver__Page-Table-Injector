@@ -1,0 +1,82 @@
+name: Build PT-Injector
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-2022
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Locate solution file
+        shell: pwsh
+        run: |
+          $sln = Get-ChildItem -Path . -Filter *.sln -Recurse | Select-Object -First 1
+          if (-not $sln) { Write-Error "No .sln found!"; exit 1 }
+          Write-Host "Found solution: $($sln.FullName)"
+          "SLN_DIR=$($sln.DirectoryName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Setup MSBuild
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Install Windows Driver Kit (WDK)
+        shell: pwsh
+        run: |
+          choco install windowsdriverkit --yes --no-progress
+          Write-Host "--- Installed WDK versions ---"
+          Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\Include" -Directory -ErrorAction SilentlyContinue |
+            Select-Object -ExpandProperty Name
+
+      - name: Report LLVM / clang toolset
+        shell: pwsh
+        run: |
+          Get-ChildItem "C:\Program Files\Microsoft Visual Studio\2022" -Directory -ErrorAction SilentlyContinue |
+            Select-Object -ExpandProperty Name
+          $llvm = Get-ChildItem "C:\Program Files\Microsoft Visual Studio\2022\*\VC\Tools\Llvm" -Directory -ErrorAction SilentlyContinue
+          foreach ($d in $llvm) { Write-Host "LLVM dir: $($d.FullName)" }
+          clang-cl --version 2>$null
+
+      - name: Build (Release x64)
+        id: build1
+        continue-on-error: true
+        shell: pwsh
+        working-directory: ${{ env.SLN_DIR }}
+        run: |
+          msbuild injector.sln /p:Configuration=Release /p:Platform=x64 /m /v:n
+
+      - name: Fallback - relax LLVM version pin and retry
+        if: steps.build1.outcome == 'failure'
+        shell: pwsh
+        working-directory: ${{ env.SLN_DIR }}
+        run: |
+          Write-Host "First attempt failed. Removing LLVMToolsVersion pin and retrying..."
+          Get-ChildItem -Path . -Filter *.vcxproj -Recurse | ForEach-Object {
+            $c = Get-Content $_.FullName -Raw
+            $c = $c -replace '<LLVMToolsVersion>[^<]*</LLVMToolsVersion>', '<LLVMToolsVersion></LLVMToolsVersion>'
+            Set-Content -Path $_.FullName -Value $c -Encoding UTF8
+            Write-Host "Patched $($_.Name)"
+          }
+          msbuild injector.sln /p:Configuration=Release /p:Platform=x64 /m /v:n
+
+      - name: Show build output
+        if: always()
+        shell: pwsh
+        run: |
+          Get-ChildItem -Path . -Include *.exe,*.sys -Recurse -ErrorAction SilentlyContinue |
+            Select-Object FullName, Length, LastWriteTime | Format-Table -AutoSize
+
+      - name: Upload artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pt-injector-release
+          path: |
+            **/bin/*.exe
+            **/bin/*.sys
+            **/pt-injector.exe
+            **/driver_x64.sys
+          if-no-files-found: warn
